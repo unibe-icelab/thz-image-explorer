@@ -4,7 +4,11 @@ All notable changes to the `THz Image Explorer` project will be documented in th
 
 # Unreleased 1.4.X - X.X.2026
 
-*...
+* Fix deconvolution PSF extent: the PSF now spans its intended range in mm at any pixel pitch (it was half of it at 0.5 mm, a quarter at 0.25 mm)
+* Fix deconvolution with small PSFs (up to 256 pixels): they are now convolved, like the larger ones, instead of correlated (which flipped the beam-centre offset)
+* Fix deconvolution dropping a frequency band for some image sizes
+* Fix x and y swapped in the deconvolution's PSF size limits for non-square images
+* Fix NaN in the deconvolution for pixels with no signal in a band
 
 # 1.4.0 - 19.8.2026
 
