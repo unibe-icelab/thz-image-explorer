@@ -428,23 +428,25 @@ fn fft2d(
 /// - `b` (*&Array2<f32>*): The kernel array.
 ///
 /// # Returns
-/// - (*Array2<f32>*): The result of the convolution.
+/// - (*Array2<f32>*): The result of the convolution, the same as `convolve2d`'s FFT path gives:
+///   the kernel is flipped (a true convolution, not a correlation) and the output is the
+///   "same"-sized part starting at `(b - 1) / 2`.
 fn direct_convolve2d(a: &Array2<f32>, b: &Array2<f32>) -> Array2<f32> {
     let (a_rows, a_cols) = a.dim();
     let (b_rows, b_cols) = b.dim();
 
     let mut result = Array2::<f32>::zeros((a_rows, a_cols));
 
-    let half_b_rows = b_rows / 2;
-    let half_b_cols = b_cols / 2;
+    let half_b_rows = (b_rows as isize - 1) / 2;
+    let half_b_cols = (b_cols as isize - 1) / 2;
 
     for i in 0..a_rows {
         for j in 0..a_cols {
             let mut sum = 0.0;
             for m in 0..b_rows {
                 for n in 0..b_cols {
-                    let x = i as isize + m as isize - half_b_rows as isize;
-                    let y = j as isize + n as isize - half_b_cols as isize;
+                    let x = i as isize + half_b_rows - m as isize;
+                    let y = j as isize + half_b_cols - n as isize;
 
                     if x >= 0 && y >= 0 && (x as usize) < a_rows && (y as usize) < a_cols {
                         sum += a[[x as usize, y as usize]] * b[[m, n]];
@@ -489,6 +491,23 @@ pub fn convolve2d(
     // Calculate padding to ensure the output size matches the input
     let padded_rows = (a_rows + b_rows - 1).next_power_of_two();
     let padded_cols = (a_cols + b_cols - 1).next_power_of_two();
+
+    // The plans must have the padded lengths: a shorter plan would transform each row or column
+    // in several independent pieces and silently corrupt the result.
+    if fft_cols.len() != padded_cols
+        || ifft_cols.len() != padded_cols
+        || fft_rows.len() != padded_rows
+        || ifft_rows.len() != padded_rows
+    {
+        return Err(format!(
+            "FFT plans of {}x{} do not match the padded size {}x{}",
+            fft_rows.len(),
+            fft_cols.len(),
+            padded_rows,
+            padded_cols
+        )
+        .into());
+    }
 
     // Pad both input arrays to the calculated dimensions
     let mut a_padded = pad_array(a, (padded_rows, padded_cols));
@@ -671,10 +690,11 @@ impl Deconvolution {
 
         let eps: f32 = 1e-12; // Small constant to avoid division by zero
 
-        // Calculate the next power of two for FFT dimensions
+        // FFT sizes: the full linear convolution of the padded image with the PSF, rounded up to
+        // a power of two, as `convolve2d` pads to.
         let (n_rows, n_cols) = padded_image.dim();
-        let n_rows = n_rows.next_power_of_two();
-        let n_cols = n_cols.next_power_of_two();
+        let n_rows = (n_rows + psf.nrows() - 1).next_power_of_two();
+        let n_cols = (n_cols + psf.ncols() - 1).next_power_of_two();
 
         // Create FFT and inverse FFT plans
         let mut planner = FftPlanner::new();
@@ -873,7 +893,8 @@ impl Filter for Deconvolution {
         let max_psf_width_x = ((wx_max / dx).ceil() as usize * 2 + 1).max(3);
         let max_psf_width_y = ((wy_max / dy).ceil() as usize * 2 + 1).max(3);
 
-        if max_psf_width_x >= img_cols || max_psf_width_y >= img_rows {
+        // The scan is indexed [x, y, t]: x runs along its rows, y along its columns.
+        if max_psf_width_x >= img_rows || max_psf_width_y >= img_cols {
             log::warn!(
                 "Maximum PSF dimensions ({}x{}) are too large for image dimensions ({}x{}). Skipping deconvolution.",
                 max_psf_width_x, max_psf_width_y, img_rows, img_cols
@@ -924,8 +945,8 @@ impl Filter for Deconvolution {
                 let range_max_y = (range_max_y / dy).floor() * dy + dy;
 
                 // Constrain PSF size to be smaller than image dimensions
-                let max_allowed_x = (img_cols as f32 - 2.0) * dx / 2.0;
-                let max_allowed_y = (img_rows as f32 - 2.0) * dy / 2.0;
+                let max_allowed_x = (img_rows as f32 - 2.0) * dx / 2.0;
+                let max_allowed_y = (img_cols as f32 - 2.0) * dy / 2.0;
                 let constrained_range_x = range_max_x.min(max_allowed_x);
                 let constrained_range_y = range_max_y.min(max_allowed_y);
 
@@ -990,7 +1011,8 @@ impl Filter for Deconvolution {
                 Zip::from(&deconvolved_image)
                     .and(&filtered_image)
                     .and(&mut deconvolution_gains)
-                    .for_each(|&u, &d, g| *g = (u / d).sqrt());
+                    // A pixel with no energy in this band keeps none (not 0/0 = NaN)
+                    .for_each(|&u, &d, g| *g = if d > 0.0 { (u / d).sqrt() } else { 0.0 });
 
                 // Apply deconvolution gains in-place
                 let shape = filtered_data.dim();
@@ -1174,5 +1196,93 @@ mod tests {
 
         assert_eq!(output.time.len(), n);
         assert_eq!(output.data.shape(), input.data.shape());
+    }
+
+    /// An asymmetric kernel and an image of distinct values, sizes that are not powers of two.
+    fn convolution_inputs(b_rows: usize, b_cols: usize) -> (Array2<f32>, Array2<f32>) {
+        let a = Array2::from_shape_fn((23, 19), |(i, j)| {
+            ((i * 7 + j * 3) % 11) as f32 + 0.1 * i as f32
+        });
+        let b = Array2::from_shape_fn((b_rows, b_cols), |(m, n)| {
+            1.0 + m as f32 + 0.5 * (n * n) as f32
+        });
+        (a, b)
+    }
+
+    /// Plans sized as `convolve2d` pads `a` with `b`.
+    fn plans(a: &Array2<f32>, b: &Array2<f32>) -> [Arc<dyn rustfft::Fft<f32>>; 4] {
+        let rows = (a.nrows() + b.nrows() - 1).next_power_of_two();
+        let cols = (a.ncols() + b.ncols() - 1).next_power_of_two();
+        let mut planner = FftPlanner::new();
+        [
+            planner.plan_fft_forward(cols),
+            planner.plan_fft_inverse(cols),
+            planner.plan_fft_forward(rows),
+            planner.plan_fft_inverse(rows),
+        ]
+    }
+
+    /// The "same"-sized linear convolution, by its definition.
+    fn reference_convolution(a: &Array2<f32>, b: &Array2<f32>) -> Array2<f32> {
+        let (hr, hc) = ((b.nrows() as isize - 1) / 2, (b.ncols() as isize - 1) / 2);
+        Array2::from_shape_fn(a.dim(), |(i, j)| {
+            let mut sum = 0.0;
+            for ((m, n), &bv) in b.indexed_iter() {
+                let x = i as isize + hr - m as isize;
+                let y = j as isize + hc - n as isize;
+                if x >= 0 && y >= 0 && (x as usize) < a.nrows() && (y as usize) < a.ncols() {
+                    sum += a[[x as usize, y as usize]] * bv;
+                }
+            }
+            sum
+        })
+    }
+
+    #[test]
+    fn small_and_large_kernels_are_both_convolutions() {
+        // 15x17 = 255 elements takes the direct path, 17x17 = 289 the FFT path
+        for (b_rows, b_cols) in [(3, 5), (15, 17), (17, 17), (21, 17)] {
+            let (a, b) = convolution_inputs(b_rows, b_cols);
+            let [fc, ifc, fr, ifr] = plans(&a, &b);
+            let got = convolve2d(&a, &b, &*fc, &*ifc, &*fr, &*ifr).unwrap();
+            let want = reference_convolution(&a, &b);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let err = (&got - &want).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                err <= 1e-5 * scale,
+                "{b_rows}x{b_cols} kernel: error {err} of {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn plans_of_the_wrong_size_are_refused() {
+        let (a, b) = convolution_inputs(21, 17);
+        let mut planner = FftPlanner::new();
+        let (rows, cols) = (a.nrows().next_power_of_two(), a.ncols().next_power_of_two());
+        let (fc, ifc) = (
+            planner.plan_fft_forward(cols),
+            planner.plan_fft_inverse(cols),
+        );
+        let (fr, ifr) = (
+            planner.plan_fft_forward(rows),
+            planner.plan_fft_inverse(rows),
+        );
+        assert!(convolve2d(&a, &b, &*fc, &*ifc, &*fr, &*ifr).is_err());
+    }
+
+    #[test]
+    fn richardson_lucy_keeps_every_band_for_any_image_size() {
+        // 56x48 with a 21x17 PSF: the padded image's power of two (128x64) is not the
+        // convolution's (128x128), which used to leave a NaN image
+        let image = Array2::from_shape_fn((56, 48), |(i, j)| 1.0 + ((i * 5 + j * 3) % 7) as f32);
+        let psf = Array2::from_shape_fn((21, 17), |(m, n)| {
+            let (x, y) = (m as f32 - 10.0, n as f32 - 8.0);
+            (-(x * x) / 20.0 - (y * y) / 12.0).exp()
+        });
+        let filter = Deconvolution::new();
+        let out = filter.richardson_lucy(&image, &psf, 5).unwrap();
+        assert_eq!(out.dim(), image.dim());
+        assert!(out.iter().all(|v| v.is_finite() && *v > 0.0));
     }
 }
