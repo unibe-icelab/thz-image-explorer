@@ -282,15 +282,14 @@ pub fn create_psf_2d(
         psf_y.insert(0, 0.0);
     }
 
-    // Create the PSF grid
-    // Generate the grid of x and y coordinates based on the padded dimensions and step sizes
-    let xx: Vec<f32> = (-(x_max as f32) as i32..=x_max as f32 as i32)
-        .map(|v| v as f32 * dx)
-        .collect();
+    // Create the PSF grid: it spans ±x_max mm (and ±y_max mm) at the image's pitch, centred on 0.
+    // The bounds are in millimetres, so the number of pixels on each side is x_max / dx
+    // (the small margin keeps e.g. 3 mm / 0.1 mm from rounding down to 29).
+    let n_x = ((x_max as f32) / dx + 1e-3).floor() as i32;
+    let n_y = ((y_max as f32) / dy + 1e-3).floor() as i32;
 
-    let yy: Vec<f32> = (-(y_max as f32) as i32..=y_max as f32 as i32)
-        .map(|v| v as f32 * dy)
-        .collect();
+    let xx: Vec<f32> = (-n_x..=n_x).map(|k| k as f32 * dx).collect();
+    let yy: Vec<f32> = (-n_y..=n_y).map(|k| k as f32 * dy).collect();
 
     // Initialize a 2D array to store the interpolated PSF values
     let mut psf_2d = Array2::zeros((xx.len(), yy.len()));
@@ -329,4 +328,43 @@ pub fn gaussian(x: &Array1<f32>, params: &[f32]) -> Array1<f32> {
     x.mapv(|xi| {
         (2.0 / std::f32::consts::PI).sqrt() * (-2.0 * (xi - x0).powf(2.0) / (w * w)).exp() / w
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A beam of the given centre and width, sampled at `step` over ±`range` mm.
+    fn profile(x0: f32, w: f32, step: f32, range: f32) -> (Vec<f32>, Vec<f32>) {
+        let n = (range / step).floor() as isize;
+        let x: Vec<f32> = (-n..=n).map(|k| k as f32 * step).collect();
+        let g = gaussian(&Array1::from(x.clone()), &[x0, w]).to_vec();
+        (g, x)
+    }
+
+    #[test]
+    fn psf_spans_its_range_in_millimetres_at_any_pitch() {
+        // ±3.4 mm of profile: the PSF spans ±3 mm whatever the image's pitch
+        for (step, pixels) in [(1.0, 7), (0.5, 13), (0.25, 25), (0.1, 61)] {
+            let (gx, x) = profile(0.0, 1.0, step, 3.4);
+            let (gy, y) = profile(0.0, 1.0, step, 3.4);
+            let psf = create_psf_2d(gx, gy, x, y, step, step);
+            assert_eq!(psf.dim(), (pixels, pixels), "pitch {step} mm");
+        }
+    }
+
+    #[test]
+    fn psf_is_indexed_x_then_y_and_centred_on_its_offset() {
+        // A beam 1 mm off along x only: the peak is 2 pixels of 0.5 mm past the centre on axis 0
+        let (gx, x) = profile(1.0, 0.8, 0.5, 4.0);
+        let (gy, y) = profile(0.0, 1.6, 0.5, 4.0);
+        let psf = create_psf_2d(gx, gy, x, y, 0.5, 0.5);
+        let (rows, cols) = psf.dim();
+        let (peak, _) =
+            psf.indexed_iter().fold(
+                ((0, 0), f32::MIN),
+                |best, (ij, &v)| if v > best.1 { (ij, v) } else { best },
+            );
+        assert_eq!(peak, (rows / 2 + 2, cols / 2));
+    }
 }
